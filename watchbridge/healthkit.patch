@@ -1,0 +1,156 @@
+diff --git a/vendor/isideload/isideload/src/dev/app_ids.rs b/vendor/isideload/isideload/src/dev/app_ids.rs
+index 2e0e640..9123125 100644
+--- a/vendor/isideload/isideload/src/dev/app_ids.rs
++++ b/vendor/isideload/isideload/src/dev/app_ids.rs
+@@ -260,4 +260,31 @@ impl AppId {
+ 
+         Ok(())
+     }
++
++    /// Enables HealthKit on the App ID, so that the provisioning profile Apple
++    /// returns grants `com.apple.developer.healthkit`.
++    pub async fn ensure_healthkit_feature(
++        &mut self,
++        dev_session: &mut DeveloperSession,
++        team: &DeveloperTeam,
++        device_type: impl Into<Option<DeveloperDeviceType>> + Send,
++    ) -> Result<(), Report> {
++        if self.features.get_bool("HK421J6T7P").unwrap_or(false) {
++            return Ok(());
++        }
++
++        let mut body = plist!(dict {
++            "HK421J6T7P": true,
++        });
++        // Resend the group flag so that this update cannot switch it back off.
++        if self.features.get_bool("APG3427HIY").unwrap_or(false) {
++            body.insert("APG3427HIY".to_string(), Value::Boolean(true));
++        }
++        self.features = dev_session
++            .update_app_id(team, self, body, device_type)
++            .await?
++            .features;
++
++        Ok(())
++    }
+ }
+diff --git a/vendor/isideload/isideload/src/sideload/application.rs b/vendor/isideload/isideload/src/sideload/application.rs
+index 5970a5e..c8d61cc 100644
+--- a/vendor/isideload/isideload/src/sideload/application.rs
++++ b/vendor/isideload/isideload/src/sideload/application.rs
+@@ -172,6 +172,19 @@ impl Application {
+             .collect()
+     }
+ 
++    /// Bundles that declare why they use health data, which HealthKit requires.
++    pub fn healthkit_bundle_ids(&self) -> HashSet<String> {
++        self.bundle
++            .collect_app_id_bundles()
++            .into_iter()
++            .filter(|bundle| {
++                bundle.app_info.contains_key("NSHealthShareUsageDescription")
++                    || bundle.app_info.contains_key("NSHealthUpdateUsageDescription")
++            })
++            .filter_map(|bundle| bundle.bundle_identifier().map(str::to_string))
++            .collect()
++    }
++
+     pub async fn register_app_ids(
+         &self,
+         //mode: &ExtensionsBehavior,
+diff --git a/vendor/isideload/isideload/src/sideload/sideloader.rs b/vendor/isideload/isideload/src/sideload/sideloader.rs
+index 1ad9d0b..bb4ab40 100644
+--- a/vendor/isideload/isideload/src/sideload/sideloader.rs
++++ b/vendor/isideload/isideload/src/sideload/sideloader.rs
+@@ -41,6 +41,23 @@ pub struct Sideloader {
+     team: Option<DeveloperTeam>,
+ }
+ 
++/// The signature carries exactly what the profile grants, so an app installed from
++/// a profile without HealthKit could never read health data. Stop before installing.
++fn require_healthkit(bundle_id: &str, entitlements: &Dictionary) -> Result<(), Report> {
++    let granted = entitlements
++        .get("com.apple.developer.healthkit")
++        .and_then(|value| value.as_boolean())
++        .unwrap_or(false);
++    info!("Profile {} HealthKit granted: {}", bundle_id, granted);
++    if !granted {
++        bail!(
++            "HEALTHKIT-2: the provisioning profile for {} does not grant HealthKit",
++            bundle_id
++        );
++    }
++    Ok(())
++}
++
+ impl Sideloader {
+     /// Construct a new `Sideloader` instance with the provided configuration
+     ///
+@@ -115,6 +132,7 @@ impl Sideloader {
+         let main_app_id_str = format!("{}.{}", main_bundle_id, team.team_id);
+         app.update_bundle_id(&main_bundle_id, &main_app_id_str)?;
+         let watch_bundle_ids = app.watch_bundle_ids();
++        let healthkit_bundle_ids = app.healthkit_bundle_ids();
+ 
+         let mut app_ids = app
+             .register_app_ids(
+@@ -186,6 +204,17 @@ impl Sideloader {
+                 Err(error) => return Err(error),
+             }
+ 
++            if healthkit_bundle_ids.contains(&app_id.identifier) {
++                app_id
++                    .ensure_healthkit_feature(&mut self.dev_session, &team, device_type)
++                    .await
++                    .context(format!(
++                        "HEALTHKIT-1: Apple refused to enable HealthKit for {}",
++                        app_id.identifier
++                    ))?;
++                info!("HealthKit enabled for App ID {}", app_id.identifier);
++            }
++
+             if !is_watch && increased_memory_limit {
+                 self.dev_session
+                     .add_increased_memory_limit(&team, app_id)
+@@ -208,6 +237,12 @@ impl Sideloader {
+             .download_team_provisioning_profile(&team, &main_app_id, None)
+             .await?;
+ 
++        if healthkit_bundle_ids.contains(&main_app_id.identifier) {
++            let parsed_profile =
++                ProvisioningProfile::parse(main_provisioning_profile.encoded_profile.as_ref())?;
++            require_healthkit(&main_app_id.identifier, parsed_profile.entitlements())?;
++        }
++
+         let mut provisioning_profiles: Vec<(String, Profile, Dictionary)> = Vec::new();
+ 
+         for id in app_ids
+@@ -233,6 +268,9 @@ impl Sideloader {
+ 
+             let parsed_profile = ProvisioningProfile::parse(profile.encoded_profile.as_ref())?;
+             let entitlements = parsed_profile.entitlements().clone();
++            if healthkit_bundle_ids.contains(&bundle_id) {
++                require_healthkit(&bundle_id, &entitlements)?;
++            }
+ 
+             provisioning_profiles.push((bundle_id, profile, entitlements));
+         }
+@@ -467,3 +505,18 @@ impl Sideloader {
+         &self.apple_email
+     }
+ }
++
++#[cfg(test)]
++mod healthkit_tests {
++    use super::*;
++
++    #[test]
++    fn profile_must_grant_healthkit() {
++        let mut entitlements = Dictionary::new();
++        assert!(require_healthkit("a.b", &entitlements).is_err());
++        entitlements.insert("com.apple.developer.healthkit".into(), false.into());
++        assert!(require_healthkit("a.b", &entitlements).is_err());
++        entitlements.insert("com.apple.developer.healthkit".into(), true.into());
++        assert!(require_healthkit("a.b", &entitlements).is_ok());
++    }
++}
