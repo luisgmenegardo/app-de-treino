@@ -1,0 +1,48 @@
+name: Compilar WatchBridge corrigido
+on:
+  push:
+    paths: ["watchbridge/**", ".github/workflows/watchbridge.yml"]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: app
+      - uses: actions/checkout@v4
+        with:
+          repository: AdminZachary/WatchBridge
+          ref: d628ef4150d7d006ba75ea63ec56293d788ef046 # v0.1.10
+          path: wb
+          persist-credentials: false
+      - name: Aplicar a correção do HealthKit
+        working-directory: wb
+        shell: bash
+        run: git apply --verbose --ignore-whitespace ../app/watchbridge/healthkit.patch
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: wb/src-tauri
+      - uses: ilammy/msvc-dev-cmd@v1
+      - run: choco install strawberryperl make --no-progress
+      - uses: oven-sh/setup-bun@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Testar e compilar
+        working-directory: wb
+        shell: pwsh
+        env:
+          PYTHONUTF8: "1"
+          PYTHONIOENCODING: "utf-8"
+        run: ./scripts/Build-Windows.ps1 -BuildExecutable
+      - uses: actions/upload-artifact@v4
+        with:
+          name: watchbridge-corrigido
+          path: wb/artifacts/windows/*
+          if-no-files-found: error
+          retention-days: 7
