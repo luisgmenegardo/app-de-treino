@@ -7,7 +7,12 @@ permissions:
   contents: read
 jobs:
   ipa:
-    runs-on: macos-26
+    # Os Macs gratuitos às vezes ficam sem vaga: tenta três tipos e basta um passar.
+    strategy:
+      fail-fast: false
+      matrix:
+        mac: [macos-26, macos-26-intel, macos-15]
+    runs-on: ${{ matrix.mac }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -36,7 +41,7 @@ jobs:
           shasum -a 256 Treino.ipa
       - uses: actions/upload-artifact@v4
         with:
-          name: treino-ipa
+          name: treino-ipa-${{ matrix.mac }}
           path: Treino.ipa
           if-no-files-found: error
           retention-days: 7
